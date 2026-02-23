@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 import hafas_client
 
@@ -65,6 +66,45 @@ def load_config() -> dict[str, Any]:
 
 
 config = load_config()
+
+
+class StopRenameRequest(BaseModel):
+    name: str
+
+
+def save_config() -> None:
+    """Serialise *config* dict back to config.yaml (comments are not preserved)."""
+    with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+        yaml.dump(config, fh, allow_unicode=True, sort_keys=False)
+
+
+async def resolve_stop(stop: dict) -> None:
+    """Resolve stop_id for *stop* in place.
+
+    If stop_id is already set, converts it to str and returns.
+    Otherwise queries HAFAS. Raises HTTPException on failure.
+    """
+    if stop.get("stop_id"):
+        stop["stop_id"] = str(stop["stop_id"])
+        logger.info("Stop '%s': using configured stop_id=%s", stop["name"], stop["stop_id"])
+        return
+    logger.info("Resolving stop ID for '%s' …", stop["name"])
+    try:
+        matches = await hafas_client.find_stops(stop["name"])
+    except Exception as exc:
+        logger.error("HAFAS error resolving '%s': %s", stop["name"], exc)
+        raise HTTPException(status_code=502, detail=f"HAFAS unreachable: {exc}") from exc
+    if not matches:
+        logger.warning("No stops found for '%s'", stop["name"])
+        raise HTTPException(status_code=404, detail=f"No stop found for '{stop['name']}'")
+    stop["stop_id"] = matches[0]["id"]
+    logger.info(
+        "Resolved '%s' → stop_id=%s (%s)",
+        stop["name"],
+        stop["stop_id"],
+        matches[0]["name"],
+    )
+
 
 # ---------------------------------------------------------------------------
 # Connected clients
@@ -174,28 +214,14 @@ async def lifespan(app: FastAPI):
     global _stops
 
     for stop in config["stops"]:
-        if stop.get("stop_id"):
-            stop["stop_id"] = str(stop["stop_id"])
-            logger.info("Stop '%s': using configured stop_id=%s", stop["name"], stop["stop_id"])
-        else:
-            logger.info("Resolving stop ID for '%s' …", stop["name"])
-            try:
-                matches = await hafas_client.find_stops(stop["name"])
-                if not matches:
-                    logger.error(
-                        "No stops found for '%s'. Use --discover to explore.", stop["name"]
-                    )
-                    sys.exit(1)
-                stop["stop_id"] = matches[0]["id"]
-                logger.info(
-                    "Resolved '%s' → stop_id=%s (%s)",
-                    stop["name"],
-                    stop["stop_id"],
-                    matches[0]["name"],
-                )
-            except Exception as exc:
-                logger.error("Failed to resolve stop '%s': %s", stop["name"], exc)
-                sys.exit(1)
+        try:
+            await resolve_stop(stop)
+        except HTTPException as exc:
+            logger.error("Failed to resolve stop '%s': %s", stop["name"], exc.detail)
+            sys.exit(1)
+        except Exception as exc:
+            logger.error("Failed to resolve stop '%s': %s", stop["name"], exc)
+            sys.exit(1)
 
     _stops = config["stops"]
 
@@ -248,6 +274,91 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         if ws in _clients:
             _clients.remove(ws)
         logger.info("WebSocket client disconnected (total: %d)", len(_clients))
+
+
+# ---------------------------------------------------------------------------
+# REST endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/api/stops")
+async def add_stop(body: StopRenameRequest):
+    """Add a new stop, resolve its ID, persist to config.yaml, and broadcast."""
+    new_name = body.name.strip()
+    if not new_name:
+        raise HTTPException(status_code=422, detail="Name must not be empty")
+
+    max_deps = config["stops"][0]["max_departures"] if config["stops"] else 3
+    stop: dict[str, Any] = {
+        "name": new_name,
+        "stop_id": None,
+        "line_filter": [],
+        "direction_filter": [],
+        "max_departures": max_deps,
+    }
+
+    await resolve_stop(stop)  # raises HTTPException on failure; nothing appended yet
+
+    config["stops"].append(stop)  # _stops references the same list
+    save_config()
+
+    try:
+        await _fetch_and_broadcast()
+    except Exception as exc:
+        logger.warning("Broadcast after add failed: %s", exc)
+
+    return {"ok": True, "index": len(config["stops"]) - 1, "stop_id": stop["stop_id"], "resolved_name": stop["name"]}
+
+
+@app.delete("/api/stops/{index}")
+async def delete_stop(index: int):
+    """Delete a stop by index, persist to config.yaml, and broadcast."""
+    if index < 0 or index >= len(config["stops"]):
+        raise HTTPException(status_code=422, detail="Stop index out of range")
+    if len(config["stops"]) <= 1:
+        raise HTTPException(status_code=422, detail="Cannot delete the last stop")
+
+    config["stops"].pop(index)  # _stops references the same list
+    save_config()
+
+    try:
+        await _fetch_and_broadcast()
+    except Exception as exc:
+        logger.warning("Broadcast after delete failed: %s", exc)
+
+    return {"ok": True}
+
+
+@app.patch("/api/stops/{index}")
+async def rename_stop(index: int, body: StopRenameRequest):
+    """Rename a stop, re-resolve its ID, persist to config.yaml, and broadcast."""
+    if index < 0 or index >= len(config["stops"]):
+        raise HTTPException(status_code=422, detail="Stop index out of range")
+    new_name = body.name.strip()
+    if not new_name:
+        raise HTTPException(status_code=422, detail="Name must not be empty")
+
+    stop = config["stops"][index]
+    old_name = stop["name"]
+    old_stop_id = stop.get("stop_id")
+
+    stop["name"] = new_name
+    stop["stop_id"] = None
+
+    try:
+        await resolve_stop(stop)
+    except HTTPException:
+        stop["name"] = old_name
+        stop["stop_id"] = old_stop_id
+        raise
+
+    save_config()
+
+    try:
+        await _fetch_and_broadcast()
+    except Exception as exc:
+        logger.warning("Broadcast after rename failed: %s", exc)
+
+    return {"ok": True, "stop_id": stop["stop_id"], "resolved_name": stop["name"]}
 
 
 # ---------------------------------------------------------------------------

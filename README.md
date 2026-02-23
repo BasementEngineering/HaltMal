@@ -111,3 +111,17 @@ better async performance. No extra configuration needed.
 | Board shows "Keine Abfahrten" | Check `line_filter` / `direction_filter` — set to `[]` to show all |
 | WebSocket disconnect loop | Ensure port 8080 is free; try `port: 8081` in config |
 | `pyhafas` profile warnings | Ignored — httpx fallback is used automatically |
+
+
+## TODO
+- Different views for the stops
+   - Add different views for the stops (suburls)
+
+- Additional Data Sources
+   - Add wearther information for the stops
+   - Add a data source to figure out whether or not it is a shool holiday
+
+- Delay Probability
+   - Add a backend servie to calculate the delay probability based on historical data and current conditions, we might need a database to store historical data for this.
+   - Also consider weather for that
+   - Display the delay probability on the frontend, perhaps as a percentage or a color-coded indicator
