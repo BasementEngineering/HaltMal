@@ -257,6 +257,24 @@ footer {
   font-size: 0.85rem;
 }
 
+/* Holiday badge — green-tinted variant of .weather-widget */
+.holiday-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(76, 175, 80, 0.12);
+  border: 1px solid var(--green);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 0.85rem;
+  font-weight: normal;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--green);
+  flex-shrink: 0;
+  cursor: default;
+}
+
 /* Icon buttons */
 .icon-btn {
   background: none;

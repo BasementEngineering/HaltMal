@@ -191,9 +191,11 @@ function renderStop(stopData, stopIndex, totalStops) {
   deleteBtn.addEventListener("click", () => activateDeleteConfirm(section, stopIndex));
 
   const weatherWidget = buildWeatherWidget(stopData.weather);
+  const holidayBadge = buildHolidayBadge(stopData.school_holiday);
 
   sectionHeader.appendChild(nameLabel);
   if (weatherWidget) sectionHeader.appendChild(weatherWidget);
+  if (holidayBadge) sectionHeader.appendChild(holidayBadge);
   sectionHeader.appendChild(editBtn);
   sectionHeader.appendChild(filterBtn);
   sectionHeader.appendChild(deleteBtn);
@@ -631,6 +633,34 @@ async function doAddStop(rawName) {
     bar.appendChild(errEl);
     input.focus();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Holiday badge
+// ---------------------------------------------------------------------------
+function buildHolidayBadge(holiday) {
+  if (!holiday) return null;
+
+  const badge = document.createElement("span");
+  badge.className = "holiday-badge";
+  badge.textContent = "🏖 Schulferien";
+
+  // Tooltip: holiday name + end date formatted as dd.MM.
+  let tooltip = holiday.name || "Schulferien";
+  if (holiday.end_date) {
+    try {
+      const end = new Date(holiday.end_date + "T00:00:00");
+      const formatted = end.toLocaleDateString("de-DE", {
+        timeZone: "Europe/Berlin",
+        day: "2-digit",
+        month: "2-digit",
+      });
+      tooltip += ` — bis ${formatted}`;
+    } catch { /* leave tooltip without date */ }
+  }
+  badge.title = tooltip;
+
+  return badge;
 }
 
 // ---------------------------------------------------------------------------

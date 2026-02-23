@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import hafas_client
+import holidays_client
 import weather_client
 
 # ---------------------------------------------------------------------------
@@ -63,6 +64,7 @@ def load_config() -> dict[str, Any]:
         stop.setdefault("direction_filter", [])
         stop.setdefault("max_departures", 3)
         stop.setdefault("stop_id", None)
+        stop.setdefault("bundesland", None)
     return cfg
 
 
@@ -167,7 +169,7 @@ async def poll_loop() -> None:
 
 async def _fetch_one_stop(stop: dict) -> dict:
     max_deps: int = stop["max_departures"]
-    departures, wx = await asyncio.gather(
+    departures, wx, holiday = await asyncio.gather(
         hafas_client.get_departures(
             stop_id=stop["stop_id"],
             when=datetime.now(tz=timezone.utc),
@@ -176,6 +178,7 @@ async def _fetch_one_stop(stop: dict) -> dict:
         weather_client.get_weather(stop["lat"], stop["lon"])
         if stop.get("lat") is not None and stop.get("lon") is not None
         else asyncio.sleep(0),  # no-op coroutine when coords unavailable
+        holidays_client.get_school_holiday(stop.get("bundesland")),
     )
 
     if stop["line_filter"]:
@@ -191,6 +194,7 @@ async def _fetch_one_stop(stop: dict) -> dict:
         "stop_name": stop["name"],
         "departures": departures[:max_deps],
         "weather": wx if isinstance(wx, dict) else None,
+        "school_holiday": holiday,
     }
 
 
