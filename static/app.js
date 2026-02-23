@@ -1,7 +1,13 @@
 /* Bus Departure Board — WebSocket client */
 "use strict";
 
-const WS_URL = `ws://${location.host}/ws`;
+const _singleStopIndex = (() => {
+  const m = location.pathname.match(/^\/stops\/(\d+)$/);
+  return m ? parseInt(m[1], 10) : null;
+})();
+const WS_URL = _singleStopIndex !== null
+  ? `ws://${location.host}/ws/${_singleStopIndex}`
+  : `ws://${location.host}/ws`;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 
@@ -535,6 +541,7 @@ function activateDeleteConfirm(section, stopIndex) {
 // Add stop bar
 // ---------------------------------------------------------------------------
 function initAddStopBar() {
+  if (_singleStopIndex !== null) return;
   const board = document.getElementById("board");
   const footer = board.querySelector("footer");
   const bar = document.createElement("div");

@@ -129,6 +129,7 @@ async def resolve_stop(stop: dict) -> None:
 # Connected clients
 # ---------------------------------------------------------------------------
 _clients: list[WebSocket] = []
+_stop_clients: dict[int, list[WebSocket]] = {}
 
 
 async def broadcast(message: dict[str, Any]) -> None:
@@ -142,6 +143,22 @@ async def broadcast(message: dict[str, Any]) -> None:
             dead.append(ws)
     for ws in dead:
         _clients.remove(ws)
+
+
+async def broadcast_to_stop(stop_index: int, message: dict[str, Any]) -> None:
+    """Send *message* (as JSON) to all clients connected to /ws/{stop_index}."""
+    clients = _stop_clients.get(stop_index, [])
+    if not clients:
+        return
+    dead: list[WebSocket] = []
+    payload = json.dumps(message, ensure_ascii=False)
+    for ws in list(clients):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        clients.remove(ws)
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +243,15 @@ async def _fetch_and_broadcast() -> None:
         )
     await broadcast(message)
 
+    for i, clients in list(_stop_clients.items()):
+        if clients and 0 <= i < len(stops_payload):
+            per_stop_msg = {
+                "type": "departures",
+                "timestamp": message["timestamp"],
+                "stops": [stops_payload[i]],
+            }
+            await broadcast_to_stop(i, per_stop_msg)
+
 
 def _error_msg(text: str) -> dict[str, Any]:
     return {
@@ -305,6 +331,56 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         if ws in _clients:
             _clients.remove(ws)
         logger.info("WebSocket client disconnected (total: %d)", len(_clients))
+
+
+@app.get("/stops/{stop_index}")
+async def stop_page(stop_index: int) -> FileResponse:
+    if stop_index < 0 or stop_index >= len(_stops):
+        raise HTTPException(status_code=404, detail="Stop index out of range")
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.websocket("/ws/{stop_index}")
+async def websocket_stop_endpoint(ws: WebSocket, stop_index: int) -> None:
+    if stop_index < 0 or stop_index >= len(_stops):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    if stop_index not in _stop_clients:
+        _stop_clients[stop_index] = []
+    _stop_clients[stop_index].append(ws)
+    logger.info(
+        "WebSocket per-stop client connected (stop=%d, total for stop: %d)",
+        stop_index, len(_stop_clients[stop_index]),
+    )
+
+    try:
+        stop = _stops[stop_index]
+        result = await _fetch_one_stop(stop)
+        initial_msg = {
+            "type": "departures",
+            "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            "stops": [result],
+        }
+        await ws.send_text(json.dumps(initial_msg, ensure_ascii=False))
+    except Exception as exc:
+        logger.warning("Initial fetch for stop %d failed: %s", stop_index, exc)
+
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        clients = _stop_clients.get(stop_index, [])
+        if ws in clients:
+            clients.remove(ws)
+        logger.info(
+            "WebSocket per-stop client disconnected (stop=%d, total for stop: %d)",
+            stop_index, len(_stop_clients.get(stop_index, [])),
+        )
 
 
 # ---------------------------------------------------------------------------
