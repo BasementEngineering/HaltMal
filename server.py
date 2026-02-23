@@ -1,0 +1,305 @@
+"""
+Bus departure board — FastAPI server.
+
+Usage:
+    python server.py                       # start the board
+    python server.py --discover "Name"     # find stop IDs and exit
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import sys
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+import hafas_client
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("bus-board")
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).parent
+STATIC_DIR = BASE_DIR / "static"
+CONFIG_PATH = BASE_DIR / "config.yaml"
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict[str, Any]:
+    with open(CONFIG_PATH, encoding="utf-8") as fh:
+        cfg = yaml.safe_load(fh)
+    # Top-level defaults
+    cfg.setdefault("poll_interval_seconds", 30)
+    cfg.setdefault("port", 8080)
+    # Validate stops list
+    if not cfg.get("stops"):
+        raise ValueError("config.yaml must contain a non-empty 'stops' list")
+    for stop in cfg["stops"]:
+        if not stop.get("name"):
+            raise ValueError("Each stop in config.yaml must have a 'name'")
+        stop.setdefault("line_filter", [])
+        stop.setdefault("direction_filter", [])
+        stop.setdefault("max_departures", 3)
+        stop.setdefault("stop_id", None)
+    return cfg
+
+
+config = load_config()
+
+# ---------------------------------------------------------------------------
+# Connected clients
+# ---------------------------------------------------------------------------
+_clients: list[WebSocket] = []
+
+
+async def broadcast(message: dict[str, Any]) -> None:
+    """Send *message* (as JSON) to all connected WebSocket clients."""
+    dead: list[WebSocket] = []
+    payload = json.dumps(message, ensure_ascii=False)
+    for ws in list(_clients):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _clients.remove(ws)
+
+
+# ---------------------------------------------------------------------------
+# Poll loop
+# ---------------------------------------------------------------------------
+_stops: list[dict] = []
+
+
+async def poll_loop() -> None:
+    """Fetch departures and broadcast to clients on a fixed interval."""
+    interval = config["poll_interval_seconds"]
+    logger.info("Poll loop started (every %ds)", interval)
+
+    while True:
+        try:
+            await _fetch_and_broadcast()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Unexpected error in poll loop: %s", exc)
+            await broadcast(_error_msg(str(exc)))
+
+        await asyncio.sleep(interval)
+
+
+async def _fetch_one_stop(stop: dict) -> dict:
+    max_deps: int = stop["max_departures"]
+    departures = await hafas_client.get_departures(
+        stop_id=stop["stop_id"],
+        when=datetime.now(tz=timezone.utc),
+        max_trips=max(20, max_deps * 5),
+    )
+
+    if stop["line_filter"]:
+        departures = [d for d in departures if d["line"] in stop["line_filter"]]
+
+    if stop["direction_filter"]:
+        lc = [f.lower() for f in stop["direction_filter"]]
+        departures = [d for d in departures if any(s in d["direction"].lower() for s in lc)]
+
+    departures.sort(key=lambda d: d.get("scheduled") or "")
+
+    return {"stop_name": stop["name"], "departures": departures[:max_deps]}
+
+
+async def _fetch_and_broadcast() -> None:
+    results = await asyncio.gather(
+        *[_fetch_one_stop(s) for s in _stops],
+        return_exceptions=True,
+    )
+
+    stops_payload: list[dict] = []
+    for stop, result in zip(_stops, results):
+        if isinstance(result, Exception):
+            logger.error("Failed to fetch stop '%s': %s", stop["name"], result)
+            stops_payload.append({"stop_name": stop["name"], "departures": []})
+        else:
+            stops_payload.append(result)
+
+    message = {
+        "type": "departures",
+        "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+        "stops": stops_payload,
+    }
+
+    if _clients:
+        total = sum(len(s["departures"]) for s in stops_payload)
+        logger.info(
+            "Broadcasting %d departure(s) across %d stop(s) to %d client(s)",
+            total, len(stops_payload), len(_clients),
+        )
+    await broadcast(message)
+
+
+def _error_msg(text: str) -> dict[str, Any]:
+    return {
+        "type": "error",
+        "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+        "message": text,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Lifespan
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _stops
+
+    for stop in config["stops"]:
+        if stop.get("stop_id"):
+            stop["stop_id"] = str(stop["stop_id"])
+            logger.info("Stop '%s': using configured stop_id=%s", stop["name"], stop["stop_id"])
+        else:
+            logger.info("Resolving stop ID for '%s' …", stop["name"])
+            try:
+                matches = await hafas_client.find_stops(stop["name"])
+                if not matches:
+                    logger.error(
+                        "No stops found for '%s'. Use --discover to explore.", stop["name"]
+                    )
+                    sys.exit(1)
+                stop["stop_id"] = matches[0]["id"]
+                logger.info(
+                    "Resolved '%s' → stop_id=%s (%s)",
+                    stop["name"],
+                    stop["stop_id"],
+                    matches[0]["name"],
+                )
+            except Exception as exc:
+                logger.error("Failed to resolve stop '%s': %s", stop["name"], exc)
+                sys.exit(1)
+
+    _stops = config["stops"]
+
+    # Start poll loop as background task
+    poll_task = asyncio.create_task(poll_loop())
+
+    yield
+
+    poll_task.cancel()
+    try:
+        await poll_task
+    except asyncio.CancelledError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# FastAPI app
+# ---------------------------------------------------------------------------
+app = FastAPI(title="Bus Departure Board", lifespan=lifespan)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+    _clients.append(ws)
+    logger.info("WebSocket client connected (total: %d)", len(_clients))
+
+    # Send latest data immediately on connect
+    try:
+        await _fetch_and_broadcast()
+    except Exception as exc:
+        logger.warning("Initial fetch failed: %s", exc)
+
+    try:
+        while True:
+            # Keep connection alive; client messages are ignored
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        if ws in _clients:
+            _clients.remove(ws)
+        logger.info("WebSocket client disconnected (total: %d)", len(_clients))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _cli_discover(stop_name: str) -> None:
+    """Print matching stop IDs for *stop_name* and exit."""
+
+    async def _run() -> None:
+        print(f"Searching for stops matching '{stop_name}' …\n")
+        try:
+            matches = await hafas_client.find_stops(stop_name)
+        except Exception as exc:
+            print(f"Error: {exc}")
+            sys.exit(1)
+
+        if not matches:
+            print("No stops found.")
+            sys.exit(0)
+
+        print(f"{'ID':<15}  {'Name':<50}  {'Lat':>10}  {'Lon':>10}")
+        print("-" * 90)
+        for m in matches:
+            print(f"{m['id']:<15}  {m['name']:<50}  {m['lat']:>10.6f}  {m['lon']:>10.6f}")
+
+    asyncio.run(_run())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Bus departure board")
+    parser.add_argument(
+        "--discover",
+        metavar="STOP_NAME",
+        help="Find stop IDs matching STOP_NAME and exit",
+    )
+    args = parser.parse_args()
+
+    if args.discover:
+        _cli_discover(args.discover)
+        sys.exit(0)
+
+    import uvicorn
+
+    uvicorn.run(
+        "server:app",
+        host="0.0.0.0",
+        port=config["port"],
+        reload=False,
+        log_level="info",
+    )
+
+
+if __name__ == "__main__":
+    main()

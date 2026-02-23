@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Abfahrtstafel</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div id="board">
+    <header>
+      <div class="header-left">
+        <span class="stop-icon">🚌</span>
+        <span id="board-title">Abfahrtstafel</span>
+      </div>
+      <div class="header-right">
+        <span id="clock">--:--:--</span>
+      </div>
+    </header>
+
+    <div id="stops-container">
+      <p class="loading-msg">Verbinde …</p>
+    </div>
+
+    <footer>
+      <span id="status-text">Warte auf Daten …</span>
+      <span id="last-update"></span>
+    </footer>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

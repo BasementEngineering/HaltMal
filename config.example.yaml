@@ -1,0 +1,13 @@
+stops:
+  - name: "My Stop"
+    line_filter: []          # e.g. ["11", "22"] — empty = show all lines
+    direction_filter: []     # e.g. ["City Center"] — empty = show all directions
+    max_departures: 3
+    # stop_id: "1234567"     # optional: skip name lookup if already known
+  - name: "Another Stop"
+    line_filter: ["42"]
+    direction_filter: ["My Stop"]
+    max_departures: 3
+
+poll_interval_seconds: 30
+port: 8080
