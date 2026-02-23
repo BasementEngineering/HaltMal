@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import hafas_client
+import weather_client
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -79,14 +80,28 @@ def save_config() -> None:
 
 
 async def resolve_stop(stop: dict) -> None:
-    """Resolve stop_id for *stop* in place.
+    """Resolve stop_id (and lat/lon) for *stop* in place.
 
-    If stop_id is already set, converts it to str and returns.
-    Otherwise queries HAFAS. Raises HTTPException on failure.
+    If stop_id is already set, converts it to str.
+    If lat/lon are missing, does a HAFAS name lookup to obtain them.
+    Raises HTTPException on failure.
     """
     if stop.get("stop_id"):
         stop["stop_id"] = str(stop["stop_id"])
         logger.info("Stop '%s': using configured stop_id=%s", stop["name"], stop["stop_id"])
+        # Fetch coordinates if not yet stored (needed for weather)
+        if stop.get("lat") is None or stop.get("lon") is None:
+            try:
+                matches = await hafas_client.find_stops(stop["name"])
+                if matches:
+                    stop["lat"] = matches[0]["lat"]
+                    stop["lon"] = matches[0]["lon"]
+                    logger.info(
+                        "Resolved coordinates for '%s': (%.6f, %.6f)",
+                        stop["name"], stop["lat"], stop["lon"],
+                    )
+            except Exception as exc:
+                logger.warning("Could not resolve coordinates for '%s': %s", stop["name"], exc)
         return
     logger.info("Resolving stop ID for '%s' …", stop["name"])
     try:
@@ -98,6 +113,8 @@ async def resolve_stop(stop: dict) -> None:
         logger.warning("No stops found for '%s'", stop["name"])
         raise HTTPException(status_code=404, detail=f"No stop found for '{stop['name']}'")
     stop["stop_id"] = matches[0]["id"]
+    stop["lat"] = matches[0].get("lat")
+    stop["lon"] = matches[0].get("lon")
     logger.info(
         "Resolved '%s' → stop_id=%s (%s)",
         stop["name"],
@@ -150,10 +167,15 @@ async def poll_loop() -> None:
 
 async def _fetch_one_stop(stop: dict) -> dict:
     max_deps: int = stop["max_departures"]
-    departures = await hafas_client.get_departures(
-        stop_id=stop["stop_id"],
-        when=datetime.now(tz=timezone.utc),
-        max_trips=max(20, max_deps * 5),
+    departures, wx = await asyncio.gather(
+        hafas_client.get_departures(
+            stop_id=stop["stop_id"],
+            when=datetime.now(tz=timezone.utc),
+            max_trips=max(20, max_deps * 5),
+        ),
+        weather_client.get_weather(stop["lat"], stop["lon"])
+        if stop.get("lat") is not None and stop.get("lon") is not None
+        else asyncio.sleep(0),  # no-op coroutine when coords unavailable
     )
 
     if stop["line_filter"]:
@@ -165,7 +187,11 @@ async def _fetch_one_stop(stop: dict) -> dict:
 
     departures.sort(key=lambda d: d.get("scheduled") or "")
 
-    return {"stop_name": stop["name"], "departures": departures[:max_deps]}
+    return {
+        "stop_name": stop["name"],
+        "departures": departures[:max_deps],
+        "weather": wx if isinstance(wx, dict) else None,
+    }
 
 
 async def _fetch_and_broadcast() -> None:
@@ -224,6 +250,7 @@ async def lifespan(app: FastAPI):
             sys.exit(1)
 
     _stops = config["stops"]
+    save_config()  # persist lat/lon resolved above
 
     # Start poll loop as background task
     poll_task = asyncio.create_task(poll_loop())

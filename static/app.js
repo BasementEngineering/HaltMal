@@ -190,7 +190,10 @@ function renderStop(stopData, stopIndex, totalStops) {
   deleteBtn.disabled = totalStops <= 1;
   deleteBtn.addEventListener("click", () => activateDeleteConfirm(section, stopIndex));
 
+  const weatherWidget = buildWeatherWidget(stopData.weather);
+
   sectionHeader.appendChild(nameLabel);
+  if (weatherWidget) sectionHeader.appendChild(weatherWidget);
   sectionHeader.appendChild(editBtn);
   sectionHeader.appendChild(filterBtn);
   sectionHeader.appendChild(deleteBtn);
@@ -631,6 +634,49 @@ async function doAddStop(rawName) {
 }
 
 // ---------------------------------------------------------------------------
+// Weather widget
+// ---------------------------------------------------------------------------
+const WEATHER_ICONS = {
+  clear: "☀",
+  cloudy: "⛅",
+  fog: "≡",
+  rain: "🌧",
+  snow: "❄",
+  thunderstorm: "⛈",
+};
+
+function buildWeatherWidget(weather) {
+  if (!weather) return null;
+
+  const widget = document.createElement("span");
+  widget.className = "weather-widget";
+
+  const icon = WEATHER_ICONS[weather.condition] || "~";
+  const temp = weather.temperature_c !== null && weather.temperature_c !== undefined
+    ? `${Math.round(weather.temperature_c)}°C`
+    : "";
+
+  const iconSpan = document.createElement("span");
+  iconSpan.className = "weather-icon";
+  iconSpan.textContent = icon;
+
+  const tempSpan = document.createElement("span");
+  tempSpan.className = "weather-temp";
+  tempSpan.textContent = temp;
+
+  widget.appendChild(iconSpan);
+  if (temp) widget.appendChild(tempSpan);
+
+  // Tooltip with more detail
+  const precip = weather.precipitation_mm !== null && weather.precipitation_mm !== undefined
+    ? `  ${weather.precipitation_mm} mm/h`
+    : "";
+  widget.title = `${weather.condition}${precip}`;
+
+  return widget;
+}
+
+// ---------------------------------------------------------------------------
 // Departure row builder
 // ---------------------------------------------------------------------------
 function buildDepRow(dep) {
@@ -674,7 +720,11 @@ function buildDepRow(dep) {
 function formatTime(isoStr) {
   if (!isoStr) return "--:--";
   try {
-    return new Date(isoStr).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" });
+    return new Date(isoStr).toLocaleTimeString("de-DE", {
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "Europe/Berlin",
+    });
   } catch {
     return "--:--";
   }

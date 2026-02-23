@@ -229,6 +229,34 @@ footer {
   flex: 1;
 }
 
+/* Weather widget */
+.weather-widget {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 8px;
+  font-size: 0.85rem;
+  font-weight: normal;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.weather-icon {
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.weather-temp {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+}
+
 /* Icon buttons */
 .icon-btn {
   background: none;
